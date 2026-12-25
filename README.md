@@ -176,6 +176,38 @@ Until it is connected, the bot treats you as someone else (see [Channel Adapters
 - the admin commands (`/model`, ...) need your id in `admins`, and even then the calls that wait for the owner (shell, files, memory, MCP) are approved only from the web chat;
 - these chats are not listed in the web chat nor searched with your others.
 
+## Managed mode
+
+A chat app the operator connects from the dashboard (Lanting's `/settings/chat-apps`, see [Chat apps kept by the gateway](https://github.com/amplimit/lanting/blob/main/docs/en/channels.md#chat-apps-from-the-dashboard)) is not set up as above: the gateway keeps its bot token, runs the daemon itself as the systemd instance `lanting-channel-telegram@<account>.service`, and sends it the token over the channel WebSocket. Steps 1 to 5 are then not needed; `sudo lanting channel install telegram` installs the binary and the unit's template.
+
+The daemon runs in managed mode when it is started without `--config` (nor `LANTING_TG_CONFIG`) and with `LANTING_MANAGED=1` (or `true`; unset, empty, `0` or `false` is not managed mode, and any other value stops it at start). It then reads, from the environment the gateway gives it:
+
+| Variable | What it is |
+|----------|------------|
+| `LANTING_CHANNEL_ID`, `LANTING_ACCOUNT_ID` | the chat app's channel (`telegram`) and id |
+| `LANTING_ADAPTER_TOKEN` | the adapter token the gateway made for it |
+| `LANTING_GATEWAY_SOCKET` | the gateway's Unix socket (`/run/lanting/channel.sock`): the daemon connects over it, and its files go over it too. The gateway sends the bot token only there, and only to the instance it started |
+| `LANTING_GATEWAY` | the gateway's `ws://` address, used only without `LANTING_GATEWAY_SOCKET` (a daemon run by hand where the gateway runs none; the gateway sends the token over TCP only from loopback or through TLS) |
+| `STATE_DIRECTORY` | set by systemd: the last reply delivered and what is known of the groups are kept there, as above |
+| `LANTING_TG_BOT_API` | optional: another Bot API server, as `bot_api` above (`https://`, or `http://` to this machine only) |
+
+What it does:
+
+- **Waits for the settings.** It connects asking for them (`managed=true` on the upgrade, with `since` and `writing=true` as always), and asks nothing of Telegram before the gateway's `settings` frame gives it a `bot_token`.
+- **Says how the bot is.** It sends the gateway a `status` frame as that changes, with the revision of the settings it runs with: `connecting` while it tries the token (`getMe`), `connected` once Telegram takes it and while polls go through, `auth_failed` when Telegram refuses it, `failed` when the gateway sent no token (none is set, or it was withheld, with why) or Telegram cannot be reached (it tries again after 5 seconds, then twice as long each time, up to a minute). The dashboard shows the last error. No status, and no line of the log, holds the bot token or the adapter token: what it says of an error has the token, its secret part and anything that looks like a bot token taken out, on one line, cut to 500 characters.
+- **Takes new settings in place.** A `settings` frame of a greater revision (or of the same one with other contents, as the token sent to a session it was withheld from before) starts the bot's side again without leaving the process or the WebSocket: the poll of updates stops, the new token is tried, and once Telegram takes it every part of the daemon uses it, the command menu is set again, and polling starts again. One of a lower revision, or the same one again as a session opens, is not run: the gateway is told the last status again. While the bot is not connected, replies from the gateway wait (up to 1024, the oldest let go past that) and are delivered once it is; replies being written are not shown until then. A token of another bot forgets what was known of the groups.
+- Without `LANTING_MANAGED`, or with `--config`, the daemon runs from its config file as before.
+
+To check that a release has managed mode, run it with `--capabilities`: it prints `{"managed":1}` (the version of managed mode it speaks) and exits. A release without managed mode does not know the flag and exits with an error.
+
+## Releases
+
+Each release has, for each target, `lanting-channel-telegram-<target>.tar.gz`, its `.sha256` and its minisign signature `.minisig`, made with the key of Lanting's official releases (the one `lanting channel install` verifies with). Check one by hand with the public key Lanting ships:
+
+```bash
+minisign -V -P <public key> -m "$asset"
+```
+
 ## Check that it works
 
 The log shows the connection to the gateway:
