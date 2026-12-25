@@ -308,7 +308,7 @@ async fn connection_loop(
 
                 let outcome = match ws {
                     Connected::Tcp(ws) => {
-                        run_session(ws, &mut outbound_rx, &inbound_tx, &cfg.delivered).await
+                        run_session(*ws, &mut outbound_rx, &inbound_tx, &cfg.delivered).await
                     }
                     #[cfg(unix)]
                     Connected::Socket(ws) => {
@@ -339,7 +339,7 @@ async fn connection_loop(
 
 /// A session's WebSocket, over TCP or the gateway's Unix socket.
 enum Connected {
-    Tcp(WebSocketStream<MaybeTlsStream<TcpStream>>),
+    Tcp(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
     #[cfg(unix)]
     Socket(WebSocketStream<tokio::net::UnixStream>),
 }
@@ -382,7 +382,7 @@ async fn connect(cfg: &WsConfig) -> Result<Connected> {
     let (ws, _resp) = tokio_tungstenite::connect_async(req)
         .await
         .context("WS upgrade")?;
-    Ok(Connected::Tcp(ws))
+    Ok(Connected::Tcp(Box::new(ws)))
 }
 
 #[cfg(unix)]
