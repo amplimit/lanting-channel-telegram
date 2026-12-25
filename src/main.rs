@@ -37,7 +37,7 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -88,9 +88,10 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     init_tracing();
+    let managed = managed::requested()?;
     let config = match cli.config {
         Some(config) => {
-            if managed::requested() {
+            if managed {
                 warn!(
                     config = %config.display(),
                     "LANTING_MANAGED is set, but a config file is named: running with the file"
@@ -98,7 +99,7 @@ async fn main() -> Result<()> {
             }
             config
         }
-        None if managed::requested() => {
+        None if managed => {
             return managed::run(managed::Managed::from_env()?, cli.state).await;
         }
         None => PathBuf::from(DEFAULT_CONFIG),
@@ -198,6 +199,7 @@ async fn run(config: PathBuf, state: Option<PathBuf>) -> Result<()> {
         typing.clone(),
         me,
         Arc::new(AtomicU64::new(1)),
+        Arc::new(AtomicI64::new(0)),
         |_| {},
     ));
     let outbound_task = tokio::spawn(lanting_outbound_loop(
@@ -233,7 +235,10 @@ fn init_tracing() {
 /// §3.2 says inbound seq is adapter-side bookkeeping (gateway logs
 /// duplicates but doesn't enforce), so a per-process counter is
 /// sufficient; in managed mode, `seq` goes on across the bot's starts.
-/// `polled` is told how each poll went.
+/// `offset` is where the poll of updates starts, and is kept as it goes:
+/// the update after those passed on, or the first held. A start after a
+/// new token of the same bot goes on from there, so what the last start
+/// passed on is not passed on again. `polled` is told how each poll went.
 #[allow(clippy::too_many_arguments)]
 async fn telegram_inbound_loop(
     tg: Telegram,
@@ -243,6 +248,7 @@ async fn telegram_inbound_loop(
     typing: Typing,
     me: Arc<telegram::TelegramUser>,
     seq: Arc<AtomicU64>,
+    offset: Arc<AtomicI64>,
     polled: impl Fn(Option<&anyhow::Error>) + Send + 'static,
 ) -> Result<()> {
     // Group messages read before the gateway says it takes them would be
@@ -255,7 +261,7 @@ async fn telegram_inbound_loop(
     // the offset a poll gives, so while messages are held, polls give the
     // first of them: a restart then gets them again (seen ones are passed
     // over until then).
-    let mut next: i64 = 0;
+    let mut next: i64 = offset.load(Ordering::Relaxed);
     let mut held = Held::default();
     let mut poll = Polling(None);
     loop {
@@ -349,6 +355,10 @@ async fn telegram_inbound_loop(
                 return Ok(());
             }
         }
+        offset.store(
+            held.first_update().map_or(next, |first| first.min(next)),
+            Ordering::Relaxed,
+        );
     }
 }
 

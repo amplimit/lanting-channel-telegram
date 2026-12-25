@@ -19,7 +19,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -54,10 +54,31 @@ const SETTINGS_WITHIN: Duration = Duration::from_secs(60);
 /// Characters of a status's error at most.
 const ERROR_CHARS: usize = 500;
 
-/// Whether managed mode is asked for: `LANTING_MANAGED` set, and not to
-/// `0` or `false`.
-pub fn requested() -> bool {
-    std::env::var("LANTING_MANAGED").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "false"))
+/// Whether managed mode is asked for: `LANTING_MANAGED` is `1` or `true`;
+/// unset, empty, `0` or `false` is not. Any other value is an error, not a
+/// guess either way.
+pub fn requested() -> Result<bool> {
+    match std::env::var("LANTING_MANAGED") {
+        Ok(value) => managed_flag(&value),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("LANTING_MANAGED is not UTF-8: set it to 1 or true, or 0, false or empty")
+        }
+    }
+}
+
+fn managed_flag(value: &str) -> Result<bool> {
+    let value = value.trim();
+    if value == "1" || value.eq_ignore_ascii_case("true") {
+        Ok(true)
+    } else if value.is_empty() || value == "0" || value.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else {
+        anyhow::bail!(
+            "LANTING_MANAGED is {value:?}: set it to 1 or true for managed mode, or 0, false or \
+             empty for none"
+        )
+    }
 }
 
 /// What the gateway gives the adapter it runs, in its environment.
@@ -201,6 +222,7 @@ pub async fn run(managed: Managed, state: Option<PathBuf>) -> Result<()> {
         account_id: managed.account_id.clone(),
         typing,
         seq: Arc::new(AtomicU64::new(1)),
+        offset: Arc::new(AtomicI64::new(0)),
         reporter: Reporter::spawn(outbound_tx.clone(), managed.account_id.clone()),
     };
     let supervisor = tokio::spawn(supervise(platform, inbound_rx, to_loop));
@@ -264,6 +286,9 @@ struct Platform {
     typing: crate::Typing,
     /// Inbound frames are numbered across starts.
     seq: Arc<AtomicU64>,
+    /// Where the next start's poll of updates starts: kept across the
+    /// starts of one bot, from 0 for another.
+    offset: Arc<AtomicI64>,
     reporter: Reporter,
 }
 
@@ -393,8 +418,12 @@ async fn supervise(
                 side.starting = None;
                 platform.tg.take_token(&started.probe);
                 if bot.is_some_and(|id| id != started.me.id) {
-                    info!("the token is of another bot: forgetting what was known of the groups");
+                    info!(
+                        "the token is of another bot: forgetting what was known of the groups, \
+                         and reading its updates from the first"
+                    );
                     crate::forget_groups();
+                    platform.offset.store(0, Ordering::Relaxed);
                 }
                 bot = Some(started.me.id);
                 info!(
@@ -546,6 +575,7 @@ async fn poll(platform: Platform, started: Up) {
         platform.typing,
         Arc::new(me),
         platform.seq,
+        platform.offset,
         polled,
     )
     .await;
@@ -700,6 +730,8 @@ mod tests {
     const GOOD: &str = "123456:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawZ";
     const OTHER: &str = "654321:BBHdqTcvCH1vGWJxfSeofSAs0K5PALDsawY";
     const BAD: &str = "999999:ZZHdqTcvCH1vGWJxfSeofSAs0K5PALDsawX";
+    /// A new token of `GOOD`'s bot.
+    const SAME: &str = "123456:CCHdqTcvCH1vGWJxfSeofSAs0K5PALDsawW";
     const ADAPTER_TOKEN: &str = "adapter-token-3f9a7c1e5b";
 
     fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -712,6 +744,19 @@ mod tests {
                 .iter()
                 .find(|(k, _)| k == name)
                 .map(|(_, v)| v.clone())
+        }
+    }
+
+    #[test]
+    fn lanting_managed_is_one_true_or_not_set() {
+        for on in ["1", "true", "TRUE", " True "] {
+            assert!(managed_flag(on).expect(on), "{on}");
+        }
+        for off in ["", " ", "0", "false", "False"] {
+            assert!(!managed_flag(off).expect(off), "{off:?}");
+        }
+        for wrong in ["yes", "2", "on", "managed"] {
+            assert!(managed_flag(wrong).is_err(), "{wrong}");
         }
     }
 
@@ -896,8 +941,10 @@ mod tests {
         assert_eq!(clean(&"é".repeat(600), &[]).chars().count(), ERROR_CHARS);
     }
 
-    /// A Bot API on loopback that takes `GOOD` and `OTHER` and refuses any
-    /// other token, and notes each request as `<token> <method>`.
+    /// A Bot API on loopback that takes `GOOD`, `SAME` and `OTHER` and
+    /// refuses any other token, and notes each request as `<token>
+    /// <method>`, a poll of updates also as `<token> getUpdates@<offset>`.
+    /// `GOOD`'s bot has one update, 50, which says nothing.
     struct MockTelegram {
         url: String,
         asked: Arc<std::sync::Mutex<Vec<String>>>,
@@ -952,46 +999,25 @@ mod tests {
                             }
                             buf.extend_from_slice(&chunk[..n]);
                         }
-                        let path = head
-                            .split_whitespace()
-                            .nth(1)
-                            .unwrap_or_default()
-                            .split('?')
-                            .next()
-                            .unwrap_or_default()
-                            .to_string();
+                        let target = head.split_whitespace().nth(1).unwrap_or_default();
+                        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                        let offset: i64 = query
+                            .split('&')
+                            .find_map(|pair| pair.strip_prefix("offset="))
+                            .and_then(|o| o.parse().ok())
+                            .unwrap_or(0);
                         let (token, method) = path
                             .strip_prefix("/bot")
                             .and_then(|p| p.split_once('/'))
                             .unwrap_or(("", ""));
-                        noted
-                            .lock()
-                            .expect("lock")
-                            .push(format!("{token} {method}"));
-                        let (status, body) = if token != GOOD && token != OTHER {
-                            (
-                                "401 Unauthorized",
-                                r#"{"ok":false,"error_code":401,"description":"Unauthorized"}"#
-                                    .to_string(),
-                            )
-                        } else {
-                            let id = token.split(':').next().unwrap_or_default();
-                            let result = match method {
-                                "getMe" => format!(
-                                    r#"{{"id":{id},"is_bot":true,"first_name":"Acme","username":"acme_bot","can_read_all_group_messages":false}}"#
-                                ),
-                                "getUpdates" => {
-                                    tokio::time::sleep(Duration::from_millis(200)).await;
-                                    "[]".to_string()
-                                }
-                                "sendMessage" => {
-                                    r#"{"message_id":5,"date":0,"chat":{"id":42,"type":"private"}}"#
-                                        .to_string()
-                                }
-                                _ => "true".to_string(),
-                            };
-                            ("200 OK", format!(r#"{{"ok":true,"result":{result}}}"#))
-                        };
+                        {
+                            let mut noted = noted.lock().expect("lock");
+                            noted.push(format!("{token} {method}"));
+                            if method == "getUpdates" {
+                                noted.push(format!("{token} getUpdates@{offset}"));
+                            }
+                        }
+                        let (status, body) = Self::answer(token, method, offset).await;
                         let answer = format!(
                             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
                              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1003,6 +1029,35 @@ mod tests {
                 }
             });
             Self { url, asked }
+        }
+
+        /// The status and body a request `method` with `token` gets.
+        async fn answer(token: &str, method: &str, offset: i64) -> (&'static str, String) {
+            if ![GOOD, SAME, OTHER].contains(&token) {
+                return (
+                    "401 Unauthorized",
+                    r#"{"ok":false,"error_code":401,"description":"Unauthorized"}"#.to_string(),
+                );
+            }
+            let id = token.split(':').next().unwrap_or_default();
+            let result = match method {
+                "getMe" => format!(
+                    r#"{{"id":{id},"is_bot":true,"first_name":"Acme","username":"acme_bot","can_read_all_group_messages":false}}"#
+                ),
+                "getUpdates" => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if id == "123456" && offset <= 50 {
+                        r#"[{"update_id":50}]"#.to_string()
+                    } else {
+                        "[]".to_string()
+                    }
+                }
+                "sendMessage" => {
+                    r#"{"message_id":5,"date":0,"chat":{"id":42,"type":"private"}}"#.to_string()
+                }
+                _ => "true".to_string(),
+            };
+            ("200 OK", format!(r#"{{"ok":true,"result":{result}}}"#))
         }
 
         fn asked(&self) -> Vec<String> {
@@ -1193,7 +1248,9 @@ mod tests {
         assert_eq!(status.account_id, "sales");
         telegram.wait_for(GOOD, "getMe").await;
         telegram.wait_for(GOOD, "setMyCommands").await;
-        telegram.wait_for(GOOD, "getUpdates").await;
+        telegram.wait_for(GOOD, "getUpdates@0").await;
+        // Update 50 read, the poll goes on after it.
+        telegram.wait_for(GOOD, "getUpdates@51").await;
 
         // The same settings, as a session opens again: told how it is.
         send(&mut ws, &settings(7, Some(GOOD))).await;
@@ -1202,6 +1259,30 @@ mod tests {
         assert_eq!(
             (status.state, status.revision),
             (ChannelState::Connected, Some(7))
+        );
+
+        // A new token of the same bot: its polls go on after what the last
+        // token read, so update 50 is not passed on again.
+        send(&mut ws, &settings(8, Some(SAME))).await;
+        let (text, status) = next_status(&mut ws).await;
+        written.push(text);
+        assert_eq!(
+            (status.state, status.revision),
+            (ChannelState::Connecting, Some(8))
+        );
+        let (text, status) = next_status(&mut ws).await;
+        written.push(text);
+        assert_eq!(
+            (status.state, status.revision),
+            (ChannelState::Connected, Some(8))
+        );
+        telegram.wait_for(SAME, "getUpdates").await;
+        assert!(
+            !telegram.asked().iter().any(|a| a.starts_with(SAME)
+                && a.contains("getUpdates@")
+                && !a.ends_with("getUpdates@51")),
+            "{:?}",
+            telegram.asked()
         );
 
         // A newer token Telegram refuses: said, without it.
@@ -1258,7 +1339,9 @@ mod tests {
         let polls = |asked: &[String]| {
             asked
                 .iter()
-                .filter(|a| a.starts_with(GOOD) && a.ends_with("getUpdates"))
+                .filter(|a| {
+                    (a.starts_with(GOOD) || a.starts_with(SAME)) && a.ends_with("getUpdates")
+                })
                 .count()
         };
         let before = polls(&telegram.asked());
@@ -1281,7 +1364,8 @@ mod tests {
         );
         telegram.wait_for(OTHER, "sendMessage").await;
         telegram.wait_for(OTHER, "setMyCommands").await;
-        telegram.wait_for(OTHER, "getUpdates").await;
+        // Another bot's updates are read from the first.
+        telegram.wait_for(OTHER, "getUpdates@0").await;
 
         // The token withheld: failed, saying why.
         send(&mut ws, &settings(11, None)).await;
@@ -1295,7 +1379,7 @@ mod tests {
         assert!(error.contains("neither loopback nor TLS"), "{error}");
 
         for text in &written {
-            for secret in [GOOD, OTHER, BAD, ADAPTER_TOKEN] {
+            for secret in [GOOD, SAME, OTHER, BAD, ADAPTER_TOKEN] {
                 assert!(!text.contains(secret), "{text}");
                 let rest = secret.split_once(':').map_or(secret, |(_, rest)| rest);
                 assert!(!text.contains(rest), "{text}");

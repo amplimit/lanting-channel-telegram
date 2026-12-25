@@ -180,7 +180,7 @@ Until it is connected, the bot treats you as someone else (see [Channel Adapters
 
 A chat app the operator connects from the dashboard (Lanting's `/settings/chat-apps`, see [Chat apps kept by the gateway](https://github.com/amplimit/lanting/blob/main/docs/en/channels.md#chat-apps-from-the-dashboard)) is not set up as above: the gateway keeps its bot token, runs the daemon itself as the systemd instance `lanting-channel-telegram@<account>.service`, and sends it the token over the channel WebSocket. Steps 1 to 5 are then not needed; `sudo lanting channel install telegram` installs the binary and the unit's template.
 
-The daemon runs in managed mode when it is started without `--config` (nor `LANTING_TG_CONFIG`) and with `LANTING_MANAGED=1`. It then reads, from the environment the gateway gives it:
+The daemon runs in managed mode when it is started without `--config` (nor `LANTING_TG_CONFIG`) and with `LANTING_MANAGED=1` (or `true`; unset, empty, `0` or `false` is not managed mode, and any other value stops it at start). It then reads, from the environment the gateway gives it:
 
 | Variable | What it is |
 |----------|------------|
@@ -202,7 +202,7 @@ To check that a release has managed mode, run it with `--capabilities`: it print
 
 ## Releases
 
-Each release has, for each target, `lanting-channel-telegram-<target>.tar.gz`, its `.sha256` and, once a signing key is set up for the repository, its minisign signature `.minisig`, made with the key of Lanting's official releases (the one `lanting channel install` verifies with). Check one by hand with the public key Lanting ships:
+Each release has, for each target, `lanting-channel-telegram-<target>.tar.gz`, its `.sha256` and its minisign signature `.minisig`, made with the key of Lanting's official releases (the one `lanting channel install` verifies with). Check one by hand with the public key Lanting ships:
 
 ```bash
 minisign -V -P <public key> -m "$asset"
