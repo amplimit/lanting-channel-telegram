@@ -458,8 +458,16 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
                     Message::Text(t) => {
                         let parsed: ChannelFrame = match serde_json::from_str(&t) {
                             Ok(f) => f,
+                            // serde's text may quote what the frame holds,
+                            // a secret of the settings among it: only its
+                            // kind and place.
                             Err(e) => {
-                                warn!(error = %e, "lanting WS: malformed frame; skipping");
+                                warn!(
+                                    kind = ?e.classify(),
+                                    line = e.line(),
+                                    column = e.column(),
+                                    "lanting WS: malformed frame; skipping"
+                                );
                                 continue;
                             }
                         };
