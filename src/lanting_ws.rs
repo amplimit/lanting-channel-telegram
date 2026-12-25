@@ -13,6 +13,9 @@
 //! - heartbeat via `ChannelFrame::Ping` / `Pong`
 //! - `writing=true` in the upgrade: replies come as they are written
 //!   (`ChannelFrame::Writing`, lanting issue #325) from a gateway that does so
+//! - `managed=true` in the upgrade, in managed mode (lanting issue #519): the
+//!   gateway sends the chat app's settings (`ChannelFrame::Settings`), over
+//!   its Unix socket when it runs the adapter
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -20,6 +23,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use futures_util::{SinkExt as _, StreamExt as _};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
@@ -46,7 +50,13 @@ const INBOUND_CAPACITY: usize = 128;
 
 #[derive(Debug, Clone)]
 pub struct WsConfig {
+    /// `ws://` or `wss://`; over `socket`, only its path and query count.
     pub gateway_url: String,
+    /// The gateway's Unix socket, connected to in place of `gateway_url`'s
+    /// host.
+    pub socket: Option<PathBuf>,
+    /// Ask for the chat app's settings (`managed=true`).
+    pub managed: bool,
     pub adapter_token: String,
     pub channel_id: String,
     pub account_id: String,
@@ -284,15 +294,27 @@ async fn connection_loop(
         match connect(&cfg).await {
             Ok(ws) => {
                 info!(
-                    gateway = %cfg.gateway_url,
+                    gateway = %cfg.socket.as_ref().map_or_else(
+                        || cfg.gateway_url.clone(),
+                        |socket| socket.display().to_string()
+                    ),
                     channel = %cfg.channel_id,
                     account = %cfg.account_id,
                     since = ?cfg.delivered.since(),
+                    managed = cfg.managed,
                     "lanting WS connected"
                 );
                 backoff = RECONNECT_BACKOFF_MIN;
 
-                let outcome = run_session(ws, &mut outbound_rx, &inbound_tx, &cfg.delivered).await;
+                let outcome = match ws {
+                    Connected::Tcp(ws) => {
+                        run_session(ws, &mut outbound_rx, &inbound_tx, &cfg.delivered).await
+                    }
+                    #[cfg(unix)]
+                    Connected::Socket(ws) => {
+                        run_session(ws, &mut outbound_rx, &inbound_tx, &cfg.delivered).await
+                    }
+                };
                 match outcome {
                     SessionEnd::OutboundClosed => {
                         info!("lanting WS: outbound channel closed; daemon shutting down");
@@ -315,7 +337,14 @@ async fn connection_loop(
     }
 }
 
-async fn connect(cfg: &WsConfig) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+/// A session's WebSocket, over TCP or the gateway's Unix socket.
+enum Connected {
+    Tcp(WebSocketStream<MaybeTlsStream<TcpStream>>),
+    #[cfg(unix)]
+    Socket(WebSocketStream<tokio::net::UnixStream>),
+}
+
+async fn connect(cfg: &WsConfig) -> Result<Connected> {
     // Build the WS URL with query params per spec §3.1.
     let mut url = url::Url::parse(&cfg.gateway_url)
         .with_context(|| format!("parse lanting_gateway URL {:?}", cfg.gateway_url))?;
@@ -328,6 +357,9 @@ async fn connect(cfg: &WsConfig) -> Result<WebSocketStream<MaybeTlsStream<TcpStr
         .append_pair("channel", &cfg.channel_id)
         .append_pair("account", &cfg.account_id)
         .append_pair("writing", "true");
+    if cfg.managed {
+        url.query_pairs_mut().append_pair("managed", "true");
+    }
     // The replies kept for it while it was away come first, before any new
     // one: the gateway starts the replay as it registers the connection.
     if let Some(since) = cfg.delivered.since() {
@@ -344,10 +376,39 @@ async fn connect(cfg: &WsConfig) -> Result<WebSocketStream<MaybeTlsStream<TcpStr
         HeaderValue::from_str(&cfg.adapter_token)
             .context("adapter_token contains non-ASCII or control chars")?,
     );
+    if let Some(socket) = &cfg.socket {
+        return connect_socket(socket, req).await;
+    }
     let (ws, _resp) = tokio_tungstenite::connect_async(req)
         .await
         .context("WS upgrade")?;
-    Ok(ws)
+    Ok(Connected::Tcp(ws))
+}
+
+#[cfg(unix)]
+async fn connect_socket(
+    socket: &std::path::Path,
+    req: tokio_tungstenite::tungstenite::handshake::client::Request,
+) -> Result<Connected> {
+    let stream = tokio::net::UnixStream::connect(socket)
+        .await
+        .with_context(|| format!("connect to {}", socket.display()))?;
+    let (ws, _resp) = tokio_tungstenite::client_async(req, stream)
+        .await
+        .context("WS upgrade")?;
+    Ok(Connected::Socket(ws))
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unused_async)]
+async fn connect_socket(
+    socket: &std::path::Path,
+    _req: tokio_tungstenite::tungstenite::handshake::client::Request,
+) -> Result<Connected> {
+    anyhow::bail!(
+        "{} is a Unix socket, which this system has not",
+        socket.display()
+    )
 }
 
 enum SessionEnd {
@@ -359,8 +420,8 @@ enum SessionEnd {
     WsError(tokio_tungstenite::tungstenite::Error),
 }
 
-async fn run_session(
-    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: WebSocketStream<S>,
     outbound_rx: &mut mpsc::Receiver<ChannelFrame>,
     inbound_tx: &mpsc::Sender<ChannelFrame>,
     delivered: &Delivered,

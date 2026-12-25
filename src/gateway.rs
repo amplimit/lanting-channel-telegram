@@ -41,11 +41,31 @@ impl Gateway {
         base.set_path("/");
         base.set_query(None);
         base.set_fragment(None);
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(180))
-            .redirect(reqwest::redirect::Policy::none())
+        let http = client().build().context("build reqwest client")?;
+        Ok(Self {
+            http,
+            base,
+            token: token.to_string(),
+            channel: channel.to_string(),
+            account: account.to_string(),
+        })
+    }
+
+    /// For the gateway listening on the Unix socket `socket` (lanting issue
+    /// #519: the gateway runs this adapter and sends its secrets only over
+    /// it).
+    #[cfg(unix)]
+    pub fn over_socket(
+        socket: &std::path::Path,
+        token: &str,
+        channel: &str,
+        account: &str,
+    ) -> Result<Self> {
+        let http = client()
+            .unix_socket(socket)
             .build()
             .context("build reqwest client")?;
+        let base = url::Url::parse("http://localhost/").context("the socket's base URL")?;
         Ok(Self {
             http,
             base,
@@ -150,6 +170,12 @@ impl Gateway {
         }
         Ok(bytes)
     }
+}
+
+fn client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(180))
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 /// `<agent>/<file>` of a path `/api/v1/channel/files/<agent>/<file>`,

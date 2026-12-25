@@ -16,16 +16,39 @@
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
+/// A client of the Bot API. Its clones share the bot token, which
+/// [`Telegram::take_token`] replaces for all of them (lanting issue #519: a
+/// managed adapter is sent a new one).
 #[derive(Clone)]
 pub struct Telegram {
-    base: String,
-    /// Where files are downloaded from; also holds the bot token.
-    files: String,
+    api: String,
+    token: std::sync::Arc<std::sync::RwLock<Token>>,
     http: reqwest::Client,
     poll_timeout_seconds: u64,
 }
 
-// By hand: `base` holds the bot token.
+/// The addresses that hold the bot token.
+#[derive(Clone)]
+struct Token {
+    base: String,
+    /// Where files are downloaded from.
+    files: String,
+    /// Counts the tokens taken: what was set up with one bot (its command
+    /// menu) is set up again with the next.
+    generation: u64,
+}
+
+impl Token {
+    fn of(api: &str, bot_token: &str, generation: u64) -> Self {
+        Self {
+            base: format!("{api}/bot{bot_token}"),
+            files: format!("{api}/file/bot{bot_token}"),
+            generation,
+        }
+    }
+}
+
+// By hand: the addresses hold the bot token.
 impl std::fmt::Debug for Telegram {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Telegram")
@@ -35,6 +58,48 @@ impl std::fmt::Debug for Telegram {
 }
 
 impl Telegram {
+    fn token(&self) -> std::sync::RwLockReadGuard<'_, Token> {
+        self.token
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn base(&self) -> String {
+        self.token().base.clone()
+    }
+
+    fn files(&self) -> String {
+        self.token().files.clone()
+    }
+
+    /// How many tokens this client took before the one it has.
+    pub fn generation(&self) -> u64 {
+        self.token().generation
+    }
+
+    /// A client of its own for `bot_token`, at the same Bot API.
+    pub fn with_token(&self, bot_token: &str) -> Self {
+        Self {
+            api: self.api.clone(),
+            token: std::sync::Arc::new(std::sync::RwLock::new(Token::of(&self.api, bot_token, 0))),
+            http: self.http.clone(),
+            poll_timeout_seconds: self.poll_timeout_seconds,
+        }
+    }
+
+    /// This client and its clones use the token of `other` from now on.
+    pub fn take_token(&self, other: &Self) {
+        let next = other.token().clone();
+        let mut token = self
+            .token
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *token = Token {
+            generation: token.generation + 1,
+            ..next
+        };
+    }
+
     pub fn new(bot_api: &str, bot_token: &str, poll_timeout_seconds: u64) -> Result<Self> {
         let http = reqwest::Client::builder()
             // getUpdates long-poll timeout + 5s slack so the HTTP
@@ -50,9 +115,10 @@ impl Telegram {
         }
         .build()
         .context("build reqwest client")?;
+        let api = bot_api.trim_end_matches('/').to_string();
         Ok(Self {
-            base: format!("{}/bot{bot_token}", bot_api.trim_end_matches('/')),
-            files: format!("{}/file/bot{bot_token}", bot_api.trim_end_matches('/')),
+            token: std::sync::Arc::new(std::sync::RwLock::new(Token::of(&api, bot_token, 0))),
+            api,
             http,
             poll_timeout_seconds,
         })
@@ -63,7 +129,7 @@ impl Telegram {
     /// drops anything older than that on its end. Returns up to 100
     /// updates per call (Telegram's hard cap).
     pub async fn get_updates(&self, offset: i64) -> Result<Vec<Update>> {
-        let url = format!("{}/getUpdates", self.base);
+        let url = format!("{}/getUpdates", self.base());
         let timeout = self.poll_timeout_seconds;
         let resp: ApiResponse<Vec<serde_json::Value>> = self
             .http
@@ -107,7 +173,7 @@ impl Telegram {
     /// a `file_path` valid for 1 hour. Used by `download_file` below
     /// for voice messages.
     pub async fn get_file(&self, file_id: &str) -> Result<String> {
-        let url = format!("{}/getFile", self.base);
+        let url = format!("{}/getFile", self.base());
         let resp: ApiResponse<FileMeta> = self
             .http
             .get(&url)
@@ -132,7 +198,7 @@ impl Telegram {
     /// Download the raw bytes of a Telegram-hosted file, from
     /// `<bot_api>/file/bot<token>/<file_path>`.
     pub async fn download_file(&self, file_path: &str) -> Result<Vec<u8>> {
-        let url = format!("{}/{file_path}", self.files);
+        let url = format!("{}/{file_path}", self.files());
         let mut resp = self
             .http
             .get(&url)
@@ -172,7 +238,7 @@ impl Telegram {
         reply_to_message_id: Option<i64>,
     ) -> Result<()> {
         let method = kind.method();
-        let url = format!("{}/{method}", self.base);
+        let url = format!("{}/{method}", self.base());
         // Telegram may ask the bot to slow down, and says how long to wait.
         for tried in 1..=SEND_TRIES {
             let part =
@@ -230,7 +296,7 @@ impl Telegram {
     /// the client side or until a message is sent (whichever comes first).
     /// Best-effort — failures are logged but not propagated.
     pub async fn send_typing(&self, chat_id: i64) {
-        let url = format!("{}/sendChatAction", self.base);
+        let url = format!("{}/sendChatAction", self.base());
         let body = serde_json::json!({ "chat_id": chat_id, "action": "typing" });
         if let Err(e) = self.http.post(&url).json(&body).send().await {
             // Its URL holds the bot token.
@@ -249,7 +315,7 @@ impl Telegram {
         reply_to_message_id: Option<i64>,
         buttons: &[Vec<crate::types::Button>],
     ) -> Result<i64> {
-        let url = format!("{}/sendMessage", self.base);
+        let url = format!("{}/sendMessage", self.base());
         let mut body = serde_json::json!({
             "chat_id": chat_id,
             "text": text,
@@ -317,7 +383,7 @@ impl Telegram {
     /// Tell Telegram a button press was taken, so the person's app stops
     /// waiting on it. Best-effort.
     pub async fn answer_press(&self, press_id: &str) {
-        let url = format!("{}/answerCallbackQuery", self.base);
+        let url = format!("{}/answerCallbackQuery", self.base());
         let body = serde_json::json!({ "callback_query_id": press_id });
         if let Err(e) = self.http.post(&url).json(&body).send().await {
             tracing::debug!(error = %e.without_url(), "answerCallbackQuery failed (non-fatal)");
@@ -332,7 +398,7 @@ impl Telegram {
         question: &str,
         options: &[String],
     ) -> Result<(String, i64)> {
-        let url = format!("{}/sendPoll", self.base);
+        let url = format!("{}/sendPoll", self.base());
         let body = serde_json::json!({
             "chat_id": chat_id,
             "question": question,
@@ -373,7 +439,7 @@ impl Telegram {
     /// Close poll message `message_id`, so it is answered once.
     /// Best-effort.
     pub async fn stop_poll(&self, chat_id: i64, message_id: i64) {
-        let url = format!("{}/stopPoll", self.base);
+        let url = format!("{}/stopPoll", self.base());
         let body = serde_json::json!({ "chat_id": chat_id, "message_id": message_id });
         if let Err(e) = self.http.post(&url).json(&body).send().await {
             tracing::debug!(error = %e.without_url(), "stopPoll failed (non-fatal)");
@@ -383,7 +449,7 @@ impl Telegram {
     /// Take the buttons off message `message_id`, so they are pressed once.
     /// Best-effort.
     pub async fn clear_buttons(&self, chat_id: i64, message_id: i64) {
-        let url = format!("{}/editMessageReplyMarkup", self.base);
+        let url = format!("{}/editMessageReplyMarkup", self.base());
         let body = serde_json::json!({
             "chat_id": chat_id,
             "message_id": message_id,
@@ -406,7 +472,7 @@ impl Telegram {
         html: bool,
         buttons: &[Vec<crate::types::Button>],
     ) -> Result<()> {
-        let url = format!("{}/editMessageText", self.base);
+        let url = format!("{}/editMessageText", self.base());
         let mut body = serde_json::json!({
             "chat_id": chat_id,
             "message_id": message_id,
@@ -439,7 +505,7 @@ impl Telegram {
 
     /// Delete the bot's message `message_id`. Best-effort.
     pub async fn delete_message(&self, chat_id: i64, message_id: i64) {
-        let url = format!("{}/deleteMessage", self.base);
+        let url = format!("{}/deleteMessage", self.base());
         let body = serde_json::json!({ "chat_id": chat_id, "message_id": message_id });
         if let Err(e) = self.http.post(&url).json(&body).send().await {
             tracing::debug!(error = %e.without_url(), "deleteMessage failed (non-fatal)");
@@ -449,7 +515,7 @@ impl Telegram {
     /// The bot itself (`getMe`): its id and username, by which a group
     /// message is known to address it (lanting issue #263).
     pub async fn get_me(&self) -> Result<TelegramUser> {
-        let url = format!("{}/getMe", self.base);
+        let url = format!("{}/getMe", self.base());
         let resp: ApiResponse<TelegramUser> = self
             .http
             .get(&url)
@@ -484,7 +550,7 @@ impl Telegram {
         commands: &[crate::types::ChannelCommand],
     ) -> Result<usize> {
         let menu = menu_entries(commands);
-        let url = format!("{}/setMyCommands", self.base);
+        let url = format!("{}/setMyCommands", self.base());
         let body = serde_json::json!({ "commands": menu });
         let resp: ApiResponse<serde_json::Value> = self
             .http

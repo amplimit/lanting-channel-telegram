@@ -27,6 +27,7 @@
 mod config;
 mod gateway;
 mod lanting_ws;
+mod managed;
 mod markdown;
 mod telegram;
 mod types;
@@ -61,29 +62,56 @@ use crate::types::{
 )]
 struct Cli {
     /// Path to the daemon's TOML config file. See README for the
-    /// schema. Defaults to /etc/lanting-channel-telegram/config.toml
-    /// for system installs; ./config.toml otherwise.
-    #[arg(
-        long,
-        env = "LANTING_TG_CONFIG",
-        default_value = "/etc/lanting-channel-telegram/config.toml"
-    )]
-    config: PathBuf,
+    /// schema. Defaults to /etc/lanting-channel-telegram/config.toml.
+    /// Without it, and with `LANTING_MANAGED=1`, the daemon runs in
+    /// managed mode: the gateway sends it the bot token (see README).
+    #[arg(long, env = "LANTING_TG_CONFIG")]
+    config: Option<PathBuf>,
     /// Where the daemon keeps the last reply it delivered, to resume from
     /// after a restart. Defaults to `<account_id>.state.json` in systemd's
     /// `StateDirectory`, else next to the config file.
     #[arg(long, env = "LANTING_TG_STATE")]
     state: Option<PathBuf>,
+    /// Print what this adapter supports as JSON, `{"managed":1}`, and exit.
+    #[arg(long)]
+    capabilities: bool,
 }
+
+/// The config file read when none is named, outside managed mode.
+const DEFAULT_CONFIG: &str = "/etc/lanting-channel-telegram/config.toml";
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    init_tracing();
     let cli = Cli::parse();
-    let cfg = Config::load(&cli.config)
-        .with_context(|| format!("loading config from {}", cli.config.display()))?;
+    if cli.capabilities {
+        println!("{}", managed::CAPABILITIES);
+        return Ok(());
+    }
+    init_tracing();
+    let config = match cli.config {
+        Some(config) => {
+            if managed::requested() {
+                warn!(
+                    config = %config.display(),
+                    "LANTING_MANAGED is set, but a config file is named: running with the file"
+                );
+            }
+            config
+        }
+        None if managed::requested() => {
+            return managed::run(managed::Managed::from_env()?, cli.state).await;
+        }
+        None => PathBuf::from(DEFAULT_CONFIG),
+    };
+    run(config, cli.state).await
+}
+
+/// Run with the config file `config`.
+async fn run(config: PathBuf, state: Option<PathBuf>) -> Result<()> {
+    let cfg = Config::load(&config)
+        .with_context(|| format!("loading config from {}", config.display()))?;
     info!(
-        config = %cli.config.display(),
+        config = %config.display(),
         gateway = %cfg.lanting_gateway,
         channel = %cfg.channel_id,
         account = %cfg.account_id,
@@ -129,28 +157,24 @@ async fn main() -> Result<()> {
         &cfg.account_id,
     )
     .context("lanting gateway client init")?;
-    let typing = {
-        let tg = telegram.clone();
-        Typing::new(move |chat_id| {
-            let tg = tg.clone();
-            Box::pin(async move { tg.send_typing(chat_id).await })
-        })
-    };
+    let typing = Typing::of(&telegram);
     // The last reply delivered, to resume from (issue #23).
-    let state = cli.state.clone().or_else(|| {
+    let state = state.or_else(|| {
         // systemd sets it to the unit's StateDirectory (the first, when
         // there are several).
         let dir = std::env::var("STATE_DIRECTORY")
             .ok()
             .and_then(|dirs| dirs.split(':').next().map(PathBuf::from))
             .filter(|dir| !dir.as_os_str().is_empty())
-            .or_else(|| cli.config.parent().map(std::path::Path::to_path_buf))?;
+            .or_else(|| config.parent().map(std::path::Path::to_path_buf))?;
         Some(lanting_ws::Delivered::file_in(&dir, &cfg.account_id))
     });
     keep_groups_beside(state.as_deref());
     let delivered = Arc::new(lanting_ws::Delivered::load(state, &cfg.account_id));
     let ws = WsClient::spawn(WsConfig {
         gateway_url: cfg.lanting_gateway.clone(),
+        socket: None,
+        managed: false,
         adapter_token: cfg.adapter_token.clone(),
         channel_id: cfg.channel_id.clone(),
         account_id: cfg.account_id.clone(),
@@ -173,6 +197,8 @@ async fn main() -> Result<()> {
         cfg.account_id.clone(),
         typing.clone(),
         me,
+        Arc::new(AtomicU64::new(1)),
+        |_| {},
     ));
     let outbound_task = tokio::spawn(lanting_outbound_loop(
         telegram.clone(),
@@ -206,7 +232,9 @@ fn init_tracing() {
 /// into `ChannelFrame::Inbound`. Per-process monotonic seq counter; spec
 /// §3.2 says inbound seq is adapter-side bookkeeping (gateway logs
 /// duplicates but doesn't enforce), so a per-process counter is
-/// sufficient.
+/// sufficient; in managed mode, `seq` goes on across the bot's starts.
+/// `polled` is told how each poll went.
+#[allow(clippy::too_many_arguments)]
 async fn telegram_inbound_loop(
     tg: Telegram,
     gateway: Gateway,
@@ -214,8 +242,9 @@ async fn telegram_inbound_loop(
     account_id: String,
     typing: Typing,
     me: Arc<telegram::TelegramUser>,
+    seq: Arc<AtomicU64>,
+    polled: impl Fn(Option<&anyhow::Error>) + Send + 'static,
 ) -> Result<()> {
-    let seq = Arc::new(AtomicU64::new(1));
     // Group messages read before the gateway says it takes them would be
     // dropped for good: the first read waits for it, a while.
     let asked = std::time::Instant::now();
@@ -228,13 +257,16 @@ async fn telegram_inbound_loop(
     // over until then).
     let mut next: i64 = 0;
     let mut held = Held::default();
-    let mut poll: Option<Poll> = None;
+    let mut poll = Polling(None);
     loop {
-        let polled = poll_or_due(&mut poll, &tg, &held, next).await;
-        let updates = match polled {
+        let updates = match poll_or_due(&mut poll.0, &tg, &held, next).await {
             None => Vec::new(),
-            Some(Ok(u)) => u,
+            Some(Ok(u)) => {
+                polled(None);
+                u
+            }
             Some(Err(e)) => {
+                polled(Some(&e));
                 warn!(error = %e, "telegram getUpdates failed; backing off 5s");
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 Vec::new()
@@ -314,9 +346,6 @@ async fn telegram_inbound_loop(
                 && outbound_tx.send(f).await.is_err()
             {
                 info!("outbound channel closed; telegram inbound loop exiting");
-                if let Some((task, _)) = &poll {
-                    task.abort();
-                }
                 return Ok(());
             }
         }
@@ -362,6 +391,19 @@ type Poll = (
     tokio::task::JoinHandle<Result<Vec<telegram::Update>>>,
     std::time::Instant,
 );
+
+/// The poll in flight of a loop, given up with it: a loop stopped (for a
+/// new bot token, lanting issue #519) leaves no poll running, which would
+/// take the updates of the next.
+struct Polling(Option<Poll>);
+
+impl Drop for Polling {
+    fn drop(&mut self) {
+        if let Some((task, _)) = &self.0 {
+            task.abort();
+        }
+    }
+}
 
 /// The updates of the poll in flight (asking one from `next`, or from the
 /// first held update, when none is), or none when the first of the held
@@ -738,6 +780,19 @@ fn change_group(chat_id: i64, change: impl FnOnce(Known) -> Option<Known>) {
             known.remove(&chat_id);
         }
     }
+    save_groups(&known);
+}
+
+/// Forget what is known of the groups: it was of another bot (lanting issue
+/// #519: a managed adapter is sent another bot's token).
+fn forget_groups() {
+    let Ok(mut known) = GROUPS.lock() else {
+        return;
+    };
+    if known.is_empty() {
+        return;
+    }
+    known.clear();
     save_groups(&known);
 }
 
@@ -1743,6 +1798,15 @@ impl Typing {
         }
     }
 
+    /// The indicator sent with `tg`.
+    fn of(tg: &Telegram) -> Self {
+        let tg = tg.clone();
+        Self::new(move |chat_id| {
+            let tg = tg.clone();
+            Box::pin(async move { tg.send_typing(chat_id).await })
+        })
+    }
+
     fn chats(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Waiting>> {
         self.chats
             .lock()
@@ -1838,8 +1902,9 @@ async fn lanting_outbound_loop(
     typing: Typing,
     delivered: Arc<lanting_ws::Delivered>,
 ) -> Result<()> {
-    // The menu last set, so a reconnect does not set it again.
-    let mut menu: Option<Vec<types::ChannelCommand>> = None;
+    // The menu last set, and with which of the bot's tokens, so a reconnect
+    // does not set it again, and a new bot gets it too.
+    let mut menu: Option<(u64, Vec<types::ChannelCommand>)> = None;
     // Each chat's replies go through its own worker, in order (lanting issue
     // #325): a wait in one chat holds up no other, nor this loop.
     let chats = Chats::new(tg.clone(), gateway, typing, delivered);
@@ -1848,13 +1913,17 @@ async fn lanting_outbound_loop(
             ChannelFrame::Commands(c) => {
                 GATEWAY_GROUPS.store(c.groups, Ordering::Relaxed);
                 GATEWAY_SAID.store(true, Ordering::Relaxed);
-                if menu.as_ref() == Some(&c.commands) {
+                let generation = tg.generation();
+                if menu
+                    .as_ref()
+                    .is_some_and(|(set, commands)| *set == generation && *commands == c.commands)
+                {
                     continue;
                 }
                 match tg.set_my_commands(&c.commands).await {
                     Ok(n) => {
                         info!(commands = n, "telegram command menu set");
-                        menu = Some(c.commands);
+                        menu = Some((generation, c.commands));
                     }
                     Err(e) => warn!(
                         error = %e,
@@ -1873,6 +1942,17 @@ async fn lanting_outbound_loop(
             }
             ChannelFrame::Ping => {
                 warn!("Ping from gateway not yet handled; ignoring");
+            }
+            // Asked for only in managed mode, where they are taken before
+            // they come here.
+            ChannelFrame::Settings(s) => {
+                warn!(
+                    revision = s.revision,
+                    "dropping Settings frame: not in managed mode"
+                );
+            }
+            ChannelFrame::Status(_) => {
+                warn!("dropping Status frame from gateway (wrong direction)");
             }
         }
         // ChannelFrame is `#[non_exhaustive]` but lives in this crate,
