@@ -78,7 +78,7 @@ The `--name` is the account id, so the gateway finds it as `secret:channel:teleg
 Download the release for the machine, check it and install the binary:
 
 ```bash
-VERSION=0.3.0
+VERSION=0.4.0
 asset="lanting-channel-telegram-$(uname -m)-unknown-linux-musl.tar.gz"
 base="https://github.com/amplimit/lanting-channel-telegram/releases/download/v$VERSION"
 curl -fL -O "$base/$asset" -O "$base/$asset.sha256"
@@ -205,7 +205,7 @@ To check that a release has managed mode, run it with `--capabilities`: it print
 Each release has, for each target, `lanting-channel-telegram-<target>.tar.gz`, its `.sha256` and its minisign signature `.minisig`, made with the key of Lanting's official releases (the one `lanting channel install` verifies with). Check one by hand with the public key Lanting ships:
 
 ```bash
-minisign -V -P <public key> -m "$asset"
+minisign -V -P RWS7a4//iMzKWzKTcFT0tsbU95UnmhjCdfdRahu5Yd/H3VOZJ1et6yEG -m "$asset"
 ```
 
 ## Check that it works
